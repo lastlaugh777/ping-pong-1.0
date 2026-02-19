@@ -1,149 +1,133 @@
-import socket
-import json
-import threading
-import time
-import random
+import socket, threading, time
 
-WIDTH, HEIGHT = 800, 600
-BALL_SPEED = 5
-PADDLE_SPEED = 10
-COUNTDOWN_START = 3
+HOST = "127.0.0.1"
+PORT = 9090
 
-class GameServer:
-    def __init__(self, host='localhost', port=8080):
-        self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.server.bind((host, port))
-        self.server.listen(2)
-        print("🎮 Server started")
+WIDTH, HEIGHT = 900, 300
+PAD_H = 100
 
-        self.clients = {0: None, 1: None}
-        self.connected = {0: False, 1: False}
-        self.lock = threading.Lock()
-        self.reset_game_state()
-        self.sound_event = None
+left_y = HEIGHT//2 - PAD_H//2
+right_y = HEIGHT//2 - PAD_H//2
+ball_x, ball_y = WIDTH//2, HEIGHT//2
+ball_dx, ball_dy = 5, 5
+score_l, score_r = 0, 0
 
-    def reset_game_state(self):
-        self.paddles = {0: 250, 1: 250}
-        self.scores = [0, 0]
-        self.ball = {
-            "x": WIDTH // 2,
-            "y": HEIGHT // 2,
-            "vx": BALL_SPEED * random.choice([-1, 1]),
-            "vy": BALL_SPEED * random.choice([-1, 1])
-        }
-        self.countdown = COUNTDOWN_START
-        self.game_over = False
-        self.winner = None
+clients = []
+roles = ["L","R"]
+lock = threading.Lock()
+start_time = None
 
-    def handle_client(self, pid):
-        conn = self.clients[pid]
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((HOST, PORT))
+s.listen(2)
+
+print("Сервер запущений...")
+
+def send_line(conn, msg):
+    conn.sendall((msg+"\n").encode())
+
+def broadcast():
+    with lock:
+        pc=len(clients)
+        countdown=-2
+
+        if start_time:
+            cd=int(start_time-time.time())+1
+            countdown=cd if cd>0 else -1
+
+        data=f"{left_y},{right_y},{ball_x},{ball_y},{score_l},{score_r},{countdown},{pc}\n"
+
+        for c in clients[:]:
+            try:
+                c.sendall(data.encode())
+            except:
+                clients.remove(c)
+
+def handle_client(conn, role):
+    global left_y,right_y,start_time
+
+    send_line(conn,role)
+
+    buffer=""
+    while True:
         try:
-            while True:
-                data = conn.recv(64).decode()
-                with self.lock:
-                    if data == "UP":
-                        self.paddles[pid] = max(60, self.paddles[pid] - PADDLE_SPEED)
-                    elif data == "DOWN":
-                        self.paddles[pid] = min(HEIGHT - 100, self.paddles[pid] + PADDLE_SPEED)
+            data=conn.recv(1024).decode()
+            if not data: break
+            buffer+=data
+
+            while "\n" in buffer:
+                line,buffer=buffer.split("\n",1)
+                y=float(line)
+
+                with lock:
+                    if role=="L":
+                        left_y=y
+                    else:
+                        right_y=y
         except:
-            with self.lock:
-                self.connected[pid] = False
-                self.game_over = True
-                self.winner = 1 - pid  # інший гравець автоматично виграє
-                print(f"Гравець {pid} відключився. Переміг гравець {1 - pid}.")
+            break
 
-    def broadcast_state(self):
-        state = json.dumps({
-            "paddles": self.paddles,
-            "ball": self.ball,
-            "scores": self.scores,
-            "countdown": max(self.countdown, 0),
-            "winner": self.winner if self.game_over else None,
-            "sound_event": self.sound_event
-        }) + "\n"
-        for pid, conn in self.clients.items():
-            if conn:
-                try:
-                    conn.sendall(state.encode())
-                except:
-                    self.connected[pid] = False
+    with lock:
+        if conn in clients:
+            clients.remove(conn)
+        start_time=None
 
-    def ball_logic(self):
-        while self.countdown > 0:
-            time.sleep(1)
-            with self.lock:
-                self.countdown -= 1
-                self.broadcast_state()
+    conn.close()
 
-        while not self.game_over:
-            with self.lock:
-                self.ball['x'] += self.ball['vx']
-                self.ball['y'] += self.ball['vy']
+def game_loop():
+    global ball_x,ball_y,ball_dx,ball_dy,score_l,score_r,start_time
 
-                if self.ball['y'] <= 60 or self.ball['y'] >= HEIGHT:
-                    self.ball['vy'] *= -1
-                    self.sound_event = "wall_hit"
+    while True:
+        time.sleep(0.03)
 
-                if (self.ball['x'] <= 40 and self.paddles[0] <= self.ball['y'] <= self.paddles[0] + 100) or \
-                   (self.ball['x'] >= WIDTH - 40 and self.paddles[1] <= self.ball['y'] <= self.paddles[1] + 100):
-                    self.ball['vx'] *= -1
-                    self.sound_event = 'platform_hit'
+        with lock:
+            pc=len(clients)
 
-                if self.ball['x'] < 0:
-                    self.scores[1] += 1
-                    self.reset_ball()
-                elif self.ball['x'] > WIDTH:
-                    self.scores[0] += 1
-                    self.reset_ball()
+            if pc==2 and start_time is None:
+                start_time=time.time()+5
 
-                if self.scores[0] >= 10:
-                    self.game_over = True
-                    self.winner = 0
-                elif self.scores[1] >= 10:
-                    self.game_over = True
-                    self.winner = 1
+            countdown=-2
+            if start_time:
+                cd=int(start_time-time.time())+1
+                countdown=cd if cd>0 else -1
 
-                self.broadcast_state()
-                self.sound_event = None
-            time.sleep(0.016)
+            if countdown==-1 and pc==2:
+                ball_x+=ball_dx
+                ball_y+=ball_dy
 
-    def reset_ball(self):
-        self.ball = {
-            "x": WIDTH // 2,
-            "y": HEIGHT // 2,
-            "vx": BALL_SPEED * random.choice([-1, 1]),
-            "vy": BALL_SPEED * random.choice([-1, 1])
-        }
+                if ball_y<=0 or ball_y>=HEIGHT:
+                    ball_dy*=-1
 
-    def accept_players(self):
-        for pid in [0, 1]:
-            print(f"Очікуємо гравця {pid}...")
-            conn, _ = self.server.accept()
-            self.clients[pid] = conn
-            conn.sendall((str(pid) + "\n").encode())
-            self.connected[pid] = True
-            print(f"Гравець {pid} приєднався")
-            threading.Thread(target=self.handle_client, args=(pid,), daemon=True).start()
+                if ball_x<=10:
+                    if left_y<ball_y<left_y+PAD_H:
+                        ball_dx*=-1
+                    else:
+                        score_r+=1
+                        ball_x,ball_y=WIDTH//2,HEIGHT//2
 
-    def run(self):
-        while True:
-            self.accept_players()
-            self.reset_game_state()
-            threading.Thread(target=self.ball_logic, daemon=True).start()
+                if ball_x>=WIDTH-10:
+                    if right_y<ball_y<right_y+PAD_H:
+                        ball_dx*=-1
+                    else:
+                        score_l+=1
+                        ball_x,ball_y=WIDTH//2,HEIGHT//2
 
-            while not self.game_over and all(self.connected.values()):
-                time.sleep(0.1)
+        broadcast()
 
-            print(f"Гравець {self.winner} переміг!")
-            time.sleep(5)
+threading.Thread(target=game_loop,daemon=True).start()
 
-            # Закриваємо старі з'єднання
-            for pid in [0, 1]:
-                try:
-                    self.clients[pid].close()
-                except:
-                    pass
-                self.clients[pid] = None
-                self.connected[pid] = False
+while True:
+    conn,addr=s.accept()
 
-GameServer().run()
+    with lock:
+        if len(clients)>=2:
+            conn.close()
+            continue
+
+        role=roles[len(clients)]
+        clients.append(conn)
+
+    print("Підключився",role)
+    send_line(conn,role)
+    threading.Thread(target=handle_client,args=(conn,role),daemon=True).start()
